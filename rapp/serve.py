@@ -38,6 +38,7 @@ import json
 import math
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -103,6 +104,38 @@ class _Job:
         self.stop = threading.Event()
         self.started = time.time()
         self.elapsed = 0.0
+
+
+def _publish_files(stage: Path, destination: Path, obsolete: tuple[Path, ...] = ()) -> None:
+    """先完成整套输出，再逐文件替换；发布失败时恢复已经替换的文件。"""
+    files = [p.relative_to(stage) for p in stage.rglob("*") if p.is_file()]
+    with tempfile.TemporaryDirectory(dir=destination) as tmp:
+        backups = Path(tmp)
+        committed = []
+        try:
+            for rel in [*files, *obsolete]:
+                source = stage / rel
+                dest = destination / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                backup = None
+                if dest.exists():
+                    backup = backups / rel
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(dest, backup)
+                if source.is_file():
+                    source.replace(dest)
+                elif dest.exists():
+                    dest.unlink()
+                else:
+                    continue
+                committed.append((dest, backup))
+        except OSError:
+            for dest, backup in reversed(committed):
+                if backup is None:
+                    dest.unlink()
+                else:
+                    backup.replace(dest)
+            raise
 
 
 class _State:
@@ -255,12 +288,11 @@ class _State:
         """
         if self.tel is None:
             raise RuntimeError("这份数据里没有遥测，改不了计时线。")
-        if self.running() is not None:
-            raise RuntimeError(
-                "有出片任务正在跑，等它完成再改计时线 —— 不然出来的片段和重算后的圈号对不上。"
-            )
-        if not self._rebuild_lock.acquire(blocking=False):
-            raise RuntimeError("上一次重算还没结束，稍等一下。")
+        with self.lock:
+            if self.running() is not None:
+                raise RuntimeError("有出片任务正在跑，等它完成再改计时线。")
+            if not self._rebuild_lock.acquire(blocking=False):
+                raise RuntimeError("上一次重算还没结束，稍等一下。")
         try:
             lapset = laps.compute_lapset(
                 self.tel, gate=gate,
@@ -270,20 +302,20 @@ class _State:
                 raise RuntimeError("这条线切不出完整的圈，换个位置试试。")
             sa = ana.analyze(lapset, verbose=False)
 
-            if self.write_csv:
-                report.export_csv(sa, self.outdir / "tables")
-                report.export_json(sa, self.outdir / "tables" / "analysis.json")
-            if self.write_charts:
-                # 延迟导入 charts（= 延迟导入 matplotlib）。为什么：matplotlib
-                # 第一次 import 会扫一遍系统字体建缓存，有些机器要十几秒 —— 而
-                # 网页应用会先 import serve，那十几秒就搭在启动上，用户看到的是
-                # "双击了没反应"。出图反正只在重算计时线时才需要，那时再导不迟。
-                from . import charts
-
-                charts.make_all(sa, self.outdir / "charts")
-            if self.write_dashboard:
-                # 两份一起重写：改完计时线后，离线版不能还是旧圈号
-                dashboard.build_pair(sa, self.outdir, hud_pad=PAD_SECONDS)
+            with tempfile.TemporaryDirectory(dir=self.outdir) as tmp:
+                stage = Path(tmp)
+                if self.write_csv:
+                    report.export_csv(sa, stage / "tables")
+                    report.export_json(sa, stage / "tables" / "analysis.json")
+                if self.write_charts:
+                    from . import charts
+                    charts.make_all(sa, stage / "charts", strict=True)
+                if self.write_dashboard:
+                    dashboard.build_pair(sa, stage, hud_pad=PAD_SECONDS)
+                # 没有检测到弯道时不会出顶点图，旧版本的同名图也应一起撤下。
+                apex = Path("charts/corner_apex.png")
+                obsolete = (apex,) if self.write_charts and not (stage / apex).exists() else ()
+                _publish_files(stage, self.outdir, obsolete)
 
             self.sa = sa
             best = sa.lapset.best_lap
@@ -308,6 +340,8 @@ class _State:
     def start(self, lap_index: int | None) -> _Job:
         """lap_index 给 None 就是整段视频（不加前后余量，就是全片）。"""
         with self.lock:
+            if self._rebuild_lock.locked():
+                raise RuntimeError("正在重算计时线，请稍后再出片。")
             busy = self.running()
             if busy is not None:
                 raise RuntimeError(
@@ -614,7 +648,7 @@ def make_handler(session: Session) -> type[BaseHTTPRequestHandler]:
                                 "或者 {\"auto\": true} 回到自动搜索。"
                             ) from exc
                         summary = state.rebuild(laps.gate_by_time(state.tel, t))
-                except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+                except (KeyError, TypeError, ValueError, RuntimeError, OSError) as exc:
                     self._json({"error": str(exc)}, 400)
                 else:
                     self._json(summary)

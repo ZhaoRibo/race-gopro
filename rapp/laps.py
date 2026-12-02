@@ -902,22 +902,18 @@ def _project_to_centerline(
 
 def _build_grid(tel: telemetry.Telemetry, gate: Gate, crossing_times: np.ndarray, step: float) -> tuple[np.ndarray, list[Lap], float | None]:
     """根据过线时刻把整段遥测切成一个个 Lap，并重采样到统一距离网格上。"""
-    t = tel.t
-
-    # 每一圈的 GPS 下标区间
-    spans: list[tuple[int, int]] = []
-    for k in range(crossing_times.size - 1):
-        i0 = int(np.searchsorted(t, crossing_times[k]))
-        i1 = int(np.searchsorted(t, crossing_times[k + 1]))
-        i0 = max(0, min(i0, t.size - 2))
-        i1 = max(i0 + 1, min(i1, t.size - 1))
-        spans.append((i0, i1))
+    # 把插值得到的过线瞬间作为真实边界，原 GPS 下标仅用于溯源。
+    t = np.union1d(tel.t, crossing_times)
+    x, y, speed, dist = [np.interp(t, tel.t, a) for a in
+                         (tel.x, tel.y, tel.speed, tel.dist)]
+    edges = np.searchsorted(t, crossing_times)
+    spans = list(zip(edges[:-1], edges[1:]))
 
     if not spans:
         raise RuntimeError("没有切出任何完整的圈。")
 
     # 每圈的行驶距离。走线宽窄不同、GPS 噪声不同，各圈里程本来就有几米差异。
-    real_lengths = np.array([float(tel.dist[i1] - tel.dist[i0]) for i0, i1 in spans])
+    real_lengths = np.array([float(dist[i1] - dist[i0]) for i0, i1 in spans])
 
     # ------------------------------------------------------------------
     # 第一步：先按"各自里程"粗对齐，取平均走线作为参考中心线
@@ -929,9 +925,9 @@ def _build_grid(tel: telemetry.Telemetry, gate: Gate, crossing_times: np.ndarray
     cx_list, cy_list = [], []
     for i0, i1 in spans:
         sl = slice(i0, i1 + 1)
-        d = tel.dist[sl] - tel.dist[i0]
-        cx_list.append(geo.interp_to(d, tel.x[sl], grid0))
-        cy_list.append(geo.interp_to(d, tel.y[sl], grid0))
+        d = dist[sl] - dist[i0]
+        cx_list.append(geo.interp_to(d, x[sl], grid0))
+        cy_list.append(geo.interp_to(d, y[sl], grid0))
     cx = np.append(np.mean(cx_list, axis=0), np.mean(cx_list, axis=0)[0])
     cy = np.append(np.mean(cy_list, axis=0), np.mean(cy_list, axis=0)[0])
     s_center = geo.cumulative_distance(cx, cy)
@@ -950,17 +946,13 @@ def _build_grid(tel: telemetry.Telemetry, gate: Gate, crossing_times: np.ndarray
     for i0, i1 in spans:
         sl = slice(i0, i1 + 1)
         s = _project_to_centerline(
-            np.asarray(tel.x[sl]), np.asarray(tel.y[sl]), cx, cy, s_center
+            np.asarray(x[sl]), np.asarray(y[sl]), cx, cy, s_center
         )
-        s = np.mod(s - s[0], L_center)  # 绕回起点归零
-        # 解卷绕：相邻差值接近一整圈，说明跨过了 0 点
-        for j in np.where(np.diff(s) < -L_center * 0.5)[0]:
-            s[j + 1 :] += L_center
+        # 中心线首尾均为计时线，过线约束比最近点投影可靠。
+        s[0], s[-1] = 0.0, L_center
         arc.append(np.maximum.accumulate(s))
 
-    # 共同可比长度取各圈实际覆盖弧长里的最小值
-    lap_arc = float(np.min([a[-1] for a in arc]))
-    grid = np.arange(0.0, lap_arc, step)
+    grid = np.append(np.arange(0.0, L_center, step), L_center)
     if grid.size < 20:
         raise RuntimeError("单圈弧长太短，请检查起终点线设置。")
 
@@ -972,6 +964,7 @@ def _build_grid(tel: telemetry.Telemetry, gate: Gate, crossing_times: np.ndarray
 
         # 中心线弧长 → 时间 的映射
         t_of_s = geo.interp_to(s, t_seg, grid)
+        t_of_s[0], t_of_s[-1] = t_seg[0], t_seg[-1]
         al, at = tel.imu_g(t_of_s)
 
         lap = Lap(
@@ -979,15 +972,15 @@ def _build_grid(tel: telemetry.Telemetry, gate: Gate, crossing_times: np.ndarray
             t_start=float(t[i0]),
             t_end=float(t[i1]),
             duration=float(t[i1] - t[i0]),
-            start_index=i0,
-            end_index=i1,
+            start_index=int(np.searchsorted(tel.t, t[i0])),
+            end_index=int(np.searchsorted(tel.t, t[i1])),
             length=float(real_lengths[k]),
             grid=grid,
-            speed=geo.interp_to(s, tel.speed[sl], grid),
+            speed=np.interp(t_of_s, t_seg, speed[sl]),
             a_long=al,
             a_lat=at,
-            gx=geo.interp_to(s, tel.x[sl], grid),
-            gy=geo.interp_to(s, tel.y[sl], grid),
+            gx=np.interp(t_of_s, t_seg, x[sl]),
+            gy=np.interp(t_of_s, t_seg, y[sl]),
             time=t_of_s - t_of_s[0],
         )
 
@@ -1007,13 +1000,12 @@ def _build_grid(tel: telemetry.Telemetry, gate: Gate, crossing_times: np.ndarray
         # 所以既能横向比车，也能反过来校验 G 值的幅度。
         # 用原始 10Hz 速度直接差分 —— 这里是"总量"不是"峰值"，不需要平滑，
         # 平滑反而会把小的速度起伏抹掉、让总量偏小。
-        seg = (t >= t[i0]) & (t <= t[i1])
-        dv = np.diff(tel.speed[seg])
+        dv = np.diff(speed[sl])
         lap.speed_gain_ms = float(dv[dv > 0.0].sum())
 
         # 只统计“纵向 G 为正”的时间占比。不要叫它全油门 —— GoPro 测不到
         # 油门开度，而且纵向 G 里还混着侧滑项 -v·ω·sinβ，与油门无对应关系。
-        lap.accel_time_pct = float(np.mean(lap.a_long > 0.0) * 100.0)
+        lap.accel_time_pct = _positive_time_pct(tel.t_imu, tel.a_long, lap.t_start, lap.t_end)
 
         laps.append(lap)
 
@@ -1028,35 +1020,16 @@ def _build_grid(tel: telemetry.Telemetry, gate: Gate, crossing_times: np.ndarray
     return grid, laps, out_lap
 
 
-def _sector_times(
-    tel: telemetry.Telemetry, gate: Gate, crossing_times: np.ndarray, lap_len: float, n_sectors: int
-) -> tuple[list[float], list[float]]:
-    """
-    按固定距离把每圈切成若干分段，返回 (每圈的分段用时列表, 分段边界距离)。
-
-    分段边界取在"距离"上而不是"时间"上 —— 这样不同圈的分段是可比的
-    （这一点和真实赛事的 sector 定义一致）。
-    """
-    bounds = [lap_len * k / n_sectors for k in range(1, n_sectors)]
-    t = tel.t
-
-    per_lap: list[list[float]] = []
-    for k in range(crossing_times.size - 1):
-        i0 = int(np.searchsorted(t, crossing_times[k]))
-        i1 = int(np.searchsorted(t, crossing_times[k + 1]))
-        i0 = max(0, min(i0, t.size - 2))
-        i1 = max(i0 + 1, min(i1, t.size - 1))
-        d_seg = tel.dist[i0 : i1 + 1] - tel.dist[i0]
-        t_seg = t[i0 : i1 + 1]
-
-        marks = [0.0, *bounds, float(d_seg[-1])]
-        times = [float(t_seg[0])]
-        for b in marks[1:]:
-            bb = min(b, float(d_seg[-1]))
-            times.append(float(np.interp(bb, d_seg, t_seg)))
-        per_lap.append([times[j + 1] - times[j] for j in range(len(times) - 1)])
-
-    return per_lap, bounds
+def _positive_time_pct(t, signal, start, end):
+    """在 IMU 时间轴上累加正值时长，过零的小段按线性插值拆开。"""
+    interior = t[np.searchsorted(t, start, side="right"):np.searchsorted(t, end)]
+    times = np.r_[start, interior, end]
+    values = np.interp(times, t, signal)
+    a, b = values[:-1], values[1:]
+    positive = ((a > 0) | (b > 0)).astype(float)
+    crossing = a * b < 0
+    positive[crossing] = np.maximum(a[crossing], b[crossing]) / np.abs(b[crossing] - a[crossing])
+    return float(100 * np.dot(np.diff(times), positive) / (end - start))
 
 
 def compute_lapset(
@@ -1106,12 +1079,12 @@ def compute_lapset(
     grid, laps, out_lap = _build_grid(tel, gate, crossing_times, grid_step)
 
     # 分段边界按网格的实际覆盖长度来定，保证和上面的距离对齐一致
-    step = float(grid[1] - grid[0]) if grid.size > 1 else grid_step
-    per_lap_sectors, bounds = _sector_times(
-        tel, gate, crossing_times, float(grid[-1]) + step, sectors
-    )
-    for lap, secs in zip(laps, per_lap_sectors):
-        lap.sectors = secs
+    if sectors < 1:
+        raise ValueError("分段数必须至少为 1。")
+    marks = np.linspace(0, grid[-1], sectors + 1)
+    bounds = marks[1:-1].tolist()
+    for lap in laps:
+        lap.sectors = np.diff(np.interp(marks, grid, lap.time)).tolist()
 
     if verbose:
         print("\n— 圈速分析 —")

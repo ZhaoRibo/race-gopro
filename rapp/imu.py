@@ -16,8 +16,8 @@ G 值提取 —— 从 IMU 的加速度计算出赛车意义上的纵向 / 横�
     · 支架有弹性、过坎时相机在晃   → 自动跟上
     · 传感器温漂                  → 自动跟上
 
-而且逐时刻扣重力**天然没有直流偏置**：跑完一圈速度守恒，纵向加速度的整圈均值
-必须为 0，实测本实现能做到 ±0.02 g 以内。
+逐时刻扣重力后仍可能有慢变偏置。纵向用 GPS 速度导数约束低频，
+逐圈比较有符号加速度积分与首尾速度之差。
 
 ⚠ 但 `GRAV` 和 `ACCL` **不在同一个轴系**，不能直接相减。详见 `_signed_permutations()`
 和 `gravity_from_grav()` 里的说明 —— 这是本项目第二个深坑。
@@ -276,13 +276,13 @@ class GField:
     """逐时刻重力矢量及其轴变换。"""
 
     lateral_r: float = float("nan")
-    """横向 G 与 GPS 推出的 v·ω 的相关系数。**最可信的校验指标**（实测 ~0.94）。"""
+    """横向 G 与 GPS 推出的 v·ω 的相关系数。与方向输入共享信息（实测 ~0.94）。"""
 
     longitudinal_r: float = float("nan")
     """纵向 G 与 GPS 速度变化率 dv/dt 的相关系数。"""
 
     quality: float = float("nan")
-    """整体一致性：两条相关系数绝对值的平均。>0.8 很好。"""
+    """整体一致性：两条带符号相关系数的平均。>0.8 很好。"""
 
     notes: list[str] = field(default_factory=list)
 
@@ -316,6 +316,7 @@ def velocity_frame_g(
     a_long_gps: np.ndarray,
     a_lat_gps: np.ndarray,
     *,
+    speed: np.ndarray | None = None,
     cutoff_hz: float = 7.0,
     in_g: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -334,18 +335,13 @@ def velocity_frame_g(
     ----
     gravity : (N, 3) 逐时刻重力矢量（m/s²，和 acc 同一坐标系、同一时间轴），
               由 `gravity_from_grav()` 给出。
-    a_long_gps, a_lat_gps : `gps_derived_g()` 的输出（单位无所谓，只取方向）
+    a_long_gps, a_lat_gps : `gps_derived_g()` 的输出，单位 g。
 
     已知残留误差
     ------------
-    · **幅度在 ±10% 量级**（实测逐圈斜率 1.04~1.41）。根源是参照量本身：
-      GPS 的 v·ω 由强平滑后的位置算出，峰值被衰减约 5~10%，于是方向偏"纵向"、
-      幅度偏高（横向通道同样能看到 0.90~0.96 的斜率，可佐证不是本模块的问题）。
-    · **方向带宽只有约 1 Hz**：快变部分的细节来自 IMU 的幅度，不是方向。
-      好在侧滑角本身是按"秒"变化的慢量。
-    · 低加速度（|A|<3 m/s²）时 IMU 的幅度有约 1.5 倍的正向偏置（噪声底，
-      E|A+噪声| > |A|），会让极低速段（如出场圈起步、停车怠速）虚高。
-      所以"单圈最大 G"这类极值指标不可靠，**不要拿它比车**。
+    · 方向受 GPS 采样率及其平滑带宽限制。IMU 模长也会包含相机振动。
+    · GPS 参考量低于 0.15 g 或车速低于 3 m/s 时减小 IMU 权重。
+    · 纵向低频以速度导数为参考，所以两者的相关性只能用于一致性检查。
     """
     acc = np.asarray(acc, dtype=np.float64)
     t_acc = np.asarray(t_acc, dtype=np.float64)
@@ -363,14 +359,20 @@ def velocity_frame_g(
     # 方向：来自 GPS，无积分、不漂移
     lo = geo.savgol(t_gps, np.asarray(a_long_gps, dtype=np.float64), 0.8, 2)
     la = geo.savgol(t_gps, np.asarray(a_lat_gps, dtype=np.float64), 0.8, 2)
-    n = np.hypot(lo, la)
-    ok = n > 1e-9
-    safe = np.where(ok, n, 1.0)
-    cos_phi = geo.interp_to(t_gps, np.where(ok, lo / safe, 1.0), t_acc)
-    sin_phi = geo.interp_to(t_gps, np.where(ok, la / safe, 0.0), t_acc)
-
-    a_long = geo.lowpass(t_acc, mag * cos_phi, cutoff_hz)
-    a_lat = geo.lowpass(t_acc, mag * sin_phi, cutoff_hz)
+    lo, la = (np.interp(t_acc, t_gps, component) for component in (lo, la))
+    ref_g = np.hypot(lo, la)
+    # GPS 几乎测不到加速度时，单位方向对噪声非常敏感；
+    # 低速时相机的晃动也不能直接解释成车辆加速度。连续过渡到运动学估计。
+    weight = np.clip(ref_g / 0.15, 0.0, 1.0)
+    if speed is not None:
+        weight *= np.clip((np.interp(t_acc, t_gps, speed) - 0.5) / 2.5, 0.0, 1.0)
+    gain = (1 - weight) * G0 + weight * mag / np.maximum(ref_g, 1e-9)
+    a_long = geo.lowpass(t_acc, gain * lo, cutoff_hz)
+    # 纵向的慢变化受 dv/dt 约束。模长按 GPS 方向分配仍可能有偏置，
+    # 单看相关性测不出来；保留融合信号的快速残差，用 GPS 锚定慢分量。
+    lon_ref = G0 * np.interp(t_acc, t_gps, a_long_gps)
+    a_long += geo.lowpass(t_acc, lon_ref - a_long, 0.5)
+    a_lat = geo.lowpass(t_acc, gain * la, cutoff_hz)
     if in_g:
         a_long = a_long / G0
         a_lat = a_lat / G0

@@ -199,7 +199,7 @@ def plot_gg(sa: ana.SessionAnalysis, path: Path) -> Path:
     ang, rad = ana.friction_envelope(lat, lon, bins=48)
     if ang.size:
         ax.plot(rad * np.cos(ang), rad * np.sin(ang), color="#c0392b",
-                linewidth=2.0, label="抓地力包线 (99 分位)")
+                linewidth=2.0, label="观测包线 (99 分位)")
 
     # 参考圆：0.5g / 1.0g / 1.5g / 2.0g
     theta = np.linspace(0, 2 * np.pi, 361)
@@ -213,7 +213,7 @@ def plot_gg(sa: ana.SessionAnalysis, path: Path) -> Path:
     ax.set_aspect("equal")
     ax.set_xlabel("横向 G   (正值 = 左转)")
     ax.set_ylabel("纵向 G   (正值 = 加速 / 负值 = 刹车)")
-    ax.set_title("G-G 图（摩擦圆）\n散点外沿就是这条轮胎的抓地力极限")
+    ax.set_title("G-G 图（摩擦圆）\n按时间取样的本场水平加速度分布")
     ax.legend(loc="lower right", fontsize=8)
     fig.savefig(path)
     plt.close(fig)
@@ -426,7 +426,32 @@ def plot_corner_apex(sa: ana.SessionAnalysis, path: Path) -> Path:
 
 
 # ==========================================================================
-def make_all(sa: ana.SessionAnalysis, outdir: str | Path) -> list[Path]:
+def plot_gps_offsets(sa: ana.SessionAnalysis, path: Path) -> Path:
+    shifts = ana.lap_translations(sa.lapset)
+    fig, axes = plt.subplots(1, 2, figsize=(12, 6), sharex=True, sharey=True)
+    for lap in sa.lapset.laps:
+        if not lap.valid or lap.gx is None:
+            continue
+        dx, dy = shifts.get(lap.index, (0., 0.))
+        color = _PALETTE[(lap.index - 1) % len(_PALETTE)]
+        axes[0].plot(lap.gx, lap.gy, color=color, linewidth=1)
+        label = f"#{lap.index}  东 {dx:+.1f} / 北 {dy:+.1f} m" if lap.index in shifts else None
+        axes[1].plot(lap.gx - dx, lap.gy - dy, color=color, linewidth=1, label=label)
+    axes[0].set_title("原始走线")
+    axes[1].set_title("候选平移校正" if shifts else "各区段未检出一致的整圈平移")
+    if shifts:
+        axes[1].legend(title="估计偏移（已从轨迹扣除）", fontsize=8)
+    for ax in axes:
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_xlabel("东向 (m)")
+        ax.set_ylabel("北向 (m)")
+    fig.suptitle("圈间 GPS 偏移诊断 · 相对其余有效圈 · 仅供走线对照")
+    fig.savefig(path)
+    plt.close(fig)
+    return path
+
+
+def make_all(sa: ana.SessionAnalysis, outdir: str | Path, *, strict: bool = False) -> list[Path]:
     """一次生成全部图表。"""
     setup_style()
     outdir = Path(outdir)
@@ -439,6 +464,7 @@ def make_all(sa: ana.SessionAnalysis, outdir: str | Path) -> list[Path]:
         ("gg_diagram.png", plot_gg),
         ("track_map.png", plot_track_map),
         ("lap_lines.png", plot_lap_lines),
+        ("gps_offsets.png", plot_gps_offsets),
         ("corner_apex.png", plot_corner_apex),
     ]
     out: list[Path] = []
@@ -449,6 +475,8 @@ def make_all(sa: ana.SessionAnalysis, outdir: str | Path) -> list[Path]:
             if p.exists():
                 out.append(p)
         except Exception as exc:  # noqa: BLE001 - 单张图失败不该影响整体流程
+            if strict:
+                raise RuntimeError(f"生成 {name} 失败") from exc
             print(f"  生成 {name} 失败：{exc}")
     return out
 

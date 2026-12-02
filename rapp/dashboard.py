@@ -281,7 +281,7 @@ __CHARTJS_TAG__
 
   <section class="chartsec">
     <h2>G-G 图（摩擦圆）</h2>
-    <p class="hint">横轴 = 横向 G（左转为正），纵轴 = 纵向 G（加速为正）。两轴等比例，散点围出的外沿就是这条轮胎的抓地力极限。</p>
+    <p class="hint">横轴 = 横向 G（左转为正），纵轴 = 纵向 G（加速为正）。两轴等比例，外沿表示本场实际观测范围。</p>
     <div class="chartbox square"><canvas id="cGG"></canvas></div>
   </section>
 
@@ -293,7 +293,7 @@ __CHARTJS_TAG__
 
   <section class="chartsec">
     <h2>每圈走线偏差</h2>
-    <p class="hint">每一圈相对<b>平均走线</b>的横向偏移：正 = 在平均线左侧，负 = 右侧。这是看走线差异真正管用的一张 —— 噪声被抵消掉了，差异直接量化成米。</p>
+    <p class="hint">每一圈相对<b>平均走线</b>的横向偏移：正 = 在平均线左侧，负 = 右侧。这是看走线差异真正管用的一张 —— 定位漂移也会影响偏差，可在页尾查看整圈平移诊断。</p>
     <div class="chartbox tall"><canvas id="cDev"></canvas></div>
   </section>
 
@@ -792,7 +792,7 @@ new Chart(document.getElementById("cGG"), {
     pointBackgroundColor: "rgba(59,130,246,0.35)",
     pointBorderWidth: 0
   }, {
-    label: "抓地力包线",
+    label: "本场观测包线",
     type: "line",
     data: gg.env_lat.map((v,i) => ({x: v, y: gg.env_lon[i]})),
     borderColor: "#ef4444", borderWidth: 2.4, pointRadius: 0, tension: 0.3, fill: false
@@ -1251,6 +1251,7 @@ _CHART_FILES = [
     ("gg_diagram.png", "G-G 摩擦圆"),
     ("track_map.png", "赛道俯视图"),
     ("lap_lines.png", "每圈走线对比"),
+    ("gps_offsets.png", "GPS 偏移诊断与平移对照"),
     ("corner_apex.png", "逐弯顶点速度"),
 ]
 _TABLE_FILES = [
@@ -1376,7 +1377,7 @@ def _cards(sa: ana.SessionAnalysis) -> str:
         ("最大刹车G", f"{max_brk:.2f}", "g", ""),
     ]
     if t is not None and t.gfield is not None:
-        items.append(("G 值可信度", f"{t.gfield.quality:.2f}", "与 GPS 参考的一致性 (0~1)", "accent"))
+        items.append(("G 与 GPS 一致性", f"{t.gfield.quality:.2f}", "GPS 也参与方向估计", "accent"))
 
     out = []
     for k, v, sub, cls in items:

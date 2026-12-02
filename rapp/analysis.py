@@ -430,10 +430,53 @@ def rolling_best_sectors(lapset: laps.LapSet) -> float:
     return float(min(sums))
 
 
+def lap_translations(lapset: laps.LapSet) -> dict[int, np.ndarray]:
+    """估计相对其余圈的整圈平移。局部走线或方向覆盖不足时放弃。"""
+    valid = [l for l in lapset.laps if l.valid and l.gx is not None]
+    if len(valid) < 4:
+        return {}
+    paths = np.stack([np.column_stack((l.gx, l.gy)) for l in valid])
+    result = {}
+    for idx, lap in enumerate(valid):
+        ref = np.median(np.delete(paths, idx, axis=0), axis=0)
+        tangent = np.gradient(ref, axis=0)
+        normal = np.column_stack((-tangent[:, 1], tangent[:, 0]))
+        normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-9)
+        deviation = np.sum((paths[idx] - ref) * normal, axis=1)
+        # 法向残差对沿赛道的相位误差不敏感；按四个连续区间留一验证，
+        # 要求同一平移在没有参与拟合的赛道区间也能解释偏差。
+        blocks = np.array_split(np.arange(len(ref)), 4)
+        fits = []
+        for block in blocks:
+            train = np.ones(len(ref), dtype=bool)
+            train[block] = False
+            design = normal[train]
+            if np.linalg.cond(design) > 4:
+                break
+            shift = np.linalg.lstsq(design, deviation[train], rcond=None)[0]
+            before = np.mean(np.abs(deviation[block]))
+            after = np.mean(np.abs(deviation[block] - normal[block] @ shift))
+            if after > 0.7 * before:
+                break
+            fits.append(shift)
+        if len(fits) == 4:
+            shift = np.mean(fits, axis=0)
+            size = np.linalg.norm(shift)
+            if size >= 2.0 and np.max(np.linalg.norm(fits - shift, axis=1)) < 0.3 * size:
+                result[lap.index] = shift
+    return result
+
+
 def gg_points(lapset: laps.LapSet) -> tuple[np.ndarray, np.ndarray]:
     """G-G 图的所有散点（横向 G, 纵向 G）。"""
     if not lapset.laps:
         return np.zeros(0), np.zeros(0)
+    tel = lapset.telemetry
+    if tel is not None and tel.t_imu is not None:
+        # 各圈按相同的时间间隔取样，避免等距离采样让高速段在分布中过重。
+        times = np.concatenate([np.arange(l.t_start, l.t_end, 0.1) for l in lapset.laps])
+        lon, lat = tel.imu_g(times)
+        return lat, lon
     lat = np.concatenate([l.a_lat for l in lapset.laps])
     lon = np.concatenate([l.a_long for l in lapset.laps])
     return lat, lon

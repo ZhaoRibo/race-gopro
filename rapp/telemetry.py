@@ -69,6 +69,10 @@ def _gps_validator(v: np.ndarray) -> bool:
     """检验解码结果是否像一份真实 GPS 数据。"""
     if v.size == 0 or v.ndim != 2:
         return False
+    if v.shape[1] == 9:
+        v = v[v[:, 8] >= 2]
+        if not v.size:
+            return False
     lat, lon = v[:, 0], v[:, 1]
     if not np.all(np.isfinite(lat)) or not np.all(np.isfinite(lon)):
         return False
@@ -347,6 +351,9 @@ def attach_imu(
     """
     warns = tel.warnings
 
+    if acc is not None and (grav is None or t_grav is None or len(grav) < 2):
+        warns.append("缺少可用的 GRAV 重力流，采用 GPS 运动学估计。")
+        acc = None
     if acc is not None and t_imu is not None and t_imu.size >= 10:
         gl, gt = imu.gps_derived_g(tel.t, tel.speed, tel.heading, kappa=tel.curvature)
         has_ref = float(np.std(gl)) > 1e-3 and float(np.std(gt)) > 1e-3
@@ -380,7 +387,7 @@ def attach_imu(
                 ref_mag=geo.interp_to(tel.t, ref_mag, t_imu),
             )
             a_long, a_lat = imu.velocity_frame_g(
-                acc, t_imu, est.vector, tel.t, gl, gt
+                acc, t_imu, est.vector, tel.t, gl, gt, speed=tel.speed
             )
 
         tel.t_imu = t_imu
@@ -412,13 +419,13 @@ def attach_imu(
         r_lon = _r(a_lon_s[moving], gl_s[moving])
         tel.gfield.lateral_r = r_lat
         tel.gfield.longitudinal_r = r_lon
-        tel.gfield.quality = float(np.nanmean([abs(r_lat), abs(r_lon)]))
+        tel.gfield.quality = float(np.nanmean([r_lat, r_lon]))
 
         for nm, r, hint in (
             ("横向", r_lat, "相机可能随头部晃动，或支架松动"),
             ("纵向", r_lon, "速度/轨迹数据可能不完整"),
         ):
-            if np.isfinite(r) and abs(r) < 0.6:
+            if np.isfinite(r) and r < 0.6:
                 warns.append(f"输出 G 与 GPS 参考的{nm}一致性偏低（r={r:.2f}）：{hint}。")
     else:
         gl, gt = imu.gps_derived_g(tel.t, tel.speed, tel.heading, kappa=tel.curvature)
@@ -467,6 +474,15 @@ def load(mp4_path: str | Path, *, verbose: bool = True) -> Telemetry:
     if dop is not None:
         dop = dop[order]
 
+    valid = np.isfinite(t) & np.isfinite(lat) & np.isfinite(lon)
+    if fix is not None:
+        valid &= fix >= 2
+    keep = np.flatnonzero(valid)
+    keep = keep[np.r_[True, np.diff(t[keep]) > 0]] if keep.size else keep
+    t, lat, lon, alt, spd2, spd3 = (a[keep] for a in (t, lat, lon, alt, spd2, spd3))
+    fix = fix[keep] if fix is not None else None
+    dop = dop[keep] if dop is not None else None
+
     if t.size < 30:
         raise RuntimeError("有效 GPS 点太少，无法分析（至少需要约 30 个点）。")
 
@@ -475,17 +491,14 @@ def load(mp4_path: str | Path, *, verbose: bool = True) -> Telemetry:
     lon = geo.despike(t, lon, window_seconds=2.0, n_sigma=5.0)
 
     # ---- 投影到平面坐标 + 平滑 ----
-    trk = derive_track(t, lat, lon, speed=np.asarray(spd2, dtype=np.float64))
-
-    # 速度：优先用 GoPro 的多普勒速度，异常时退回位置差分
     speed = np.asarray(spd2, dtype=np.float64).copy()
-    d_from_pos = np.gradient(np.asarray(trk["dist"], dtype=np.float64), t)
     bad = (~np.isfinite(speed)) | (speed < 0) | (speed > 120.0)
     if bad.any():
-        warns.append(f"有 {int(bad.sum())} 个速度样本异常（负数或超过 432 km/h），已用位置差分替换。")
-        speed[bad] = d_from_pos[bad]
-    speed = np.clip(speed, 0.0, 120.0)
-    speed = geo.despike(t, speed, window_seconds=1.0, n_sigma=5.0)
+        position = derive_track(t, lat, lon)
+        speed[bad] = np.gradient(position["dist"], t)[bad]
+        warns.append(f"有 {int(bad.sum())} 个异常速度样本，已用位置差分替换。")
+    speed = geo.despike(t, np.clip(speed, 0, 120), window_seconds=1.0, n_sigma=5.0)
+    trk = derive_track(t, lat, lon, speed=speed)
 
     tel = Telemetry(
         source=mp4_path.name,
