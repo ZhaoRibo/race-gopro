@@ -451,9 +451,11 @@ def plot_gps_offsets(sa: ana.SessionAnalysis, path: Path) -> Path:
     return path
 
 
-def make_all(sa: ana.SessionAnalysis, outdir: str | Path, *, strict: bool = False) -> list[Path]:
+def make_all(sa: ana.SessionAnalysis, outdir: str | Path, *, strict: bool = False, font_family: str | None = None) -> list[Path]:
     """一次生成全部图表。"""
     setup_style()
+    if font_family:
+        plt.rcParams["font.sans-serif"].insert(0, font_family)
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 

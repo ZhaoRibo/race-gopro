@@ -21,6 +21,7 @@ Chart.js 走 CDN，联网即可；离线时页面会给出提示（其余表格�
 from __future__ import annotations
 
 import json
+from html import escape
 from pathlib import Path
 
 import numpy as np
@@ -1605,11 +1606,11 @@ def build(sa: ana.SessionAnalysis, path: str | Path, *, keep_laps: int = 16,
         .replace("__OFFLINE_BANNER__", _OFFLINE_BANNER if offline else "")
         .replace("__OFFLINE_GALLERY__", _chart_gallery(path.parent) if offline else "")
         .replace("__OFFLINE_FLAG__", "true" if offline else "false")
-        .replace("__DATA__", json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+        .replace("__DATA__", json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c"))
         .replace("__PAD__", f"{hud_pad:g}")
         .replace("__CARDS__", _cards(sa))
-        .replace("__TITLE__", title)
-        .replace("__SOURCE__", t.source if t else "")
+        .replace("__TITLE__", escape(title))
+        .replace("__SOURCE__", escape(t.source) if t else "")
         .replace("__BESTLAP__", laps.format_lap_time(ls.best_lap.duration) if ls.best_lap else "—")
         .replace("__NLAPS__", str(len(ls.laps)))
         .replace("__DIST__", f"{float(t.dist[-1]):.0f}" if t else "—")

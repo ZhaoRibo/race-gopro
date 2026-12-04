@@ -40,3 +40,6 @@ packaging/fonts/
 packaging/icon/
 packaging/cache/
 packaging/matplotlib/
+# iOS 本地运行时与 Xcode 用户设置
+/mobile/.runtime/
+xcuserdata/

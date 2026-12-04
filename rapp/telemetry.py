@@ -438,7 +438,7 @@ def attach_imu(
     return tel
 
 
-def load(mp4_path: str | Path, *, verbose: bool = True) -> Telemetry:
+def load(mp4_path: str | Path, *, verbose: bool = True, gpmd_blob: bytes | None = None) -> Telemetry:
     """
     从 GoPro MP4 加载完整遥测。
 
@@ -447,7 +447,7 @@ def load(mp4_path: str | Path, *, verbose: bool = True) -> Telemetry:
     mp4_path = Path(mp4_path)
     warns: list[str] = []
 
-    streams = gpmf.read_streams(mp4_path)
+    streams = gpmf.read_streams(mp4_path, gpmd_blob=gpmd_blob)
     if not streams:
         raise RuntimeError(
             f"{mp4_path.name} 里没有解析出任何遥测流。请确认录制时开启了 GPS，"
